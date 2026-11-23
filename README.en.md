@@ -13,7 +13,7 @@ This is a standalone, extended edition of [Microfiche](https://github.com/cata02
 - **Keep-newest as text** — by message count or token budget;
 - **Payload audit and diagnostics** — an attachment order map (position → page → messages), prompt-assembly vs sending comparison, log export without chat text;
 - **Other models** — Claude, GPT and other vision models via opt-in with a configurable tokens-per-page estimate;
-- **An old-format lorebook converter** (`tools/convert-lorebooks.mjs`) and **145 tests**.
+- **An old-format lorebook converter** (`tools/convert-lorebooks.mjs`) and **168 tests**.
 
 The full breakdown with technical details — in [DIFFERENCES.md](DIFFERENCES.md).
 
@@ -62,6 +62,14 @@ Manual: copy the repository contents into `data/<user>/extensions/SillyTavern-Mi
 With **Lorebook** ticked you can send all lorebooks or only selected ones. Inside an entry, `<!-- microfiche:img -->` forces an image and `<!-- microfiche:keep -->` keeps that entry as text. Entries that cannot be attributed stay as text — losing lorebook text is worse than losing an image, so the splitter never guesses.
 
 A warning toast names any active book that is unticked, so nothing degrades silently.
+
+## NoAss compatibility
+
+NoAss squashes the chat history into one message and folds the prompt's setup half (preset, card, lorebook) into a single system block. Microfiche recognizes that shape and splits the block back before drawing pages: the lorebook converts per entry again, the `img`/`keep` markers inside entries work, and the preset and card attribute as usual. The same applies to SillyTavern's built-in "Squash system messages" toggle. Nothing to configure — the split is automatic; if a merged block cannot be confidently aligned, it stays as text and a warning comes through.
+
+The archive marker inside a squashed history is handled too: the fresh message tail (**Keep newest as text**) never drops out of the request — only the marker line is removed from the blob, and the text around it keeps its place.
+
+World Info outlet entries (the "Outlet" position on forks that have it) never land in the WI blocks — they travel to `{{outlet::…}}` slots and always stay as text.
 
 ## Page viewer and export
 

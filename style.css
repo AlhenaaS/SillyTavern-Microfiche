@@ -64,3 +64,8 @@
 .mf-popup .mf-preview-details { margin-top: 16px; font-size: 0.9em; }
 .mf-popup .mf-preview-details summary { cursor: pointer; opacity: 0.8; }
 .mf-popup .mf-preview-summary { margin: 6px 0 12px; }
+
+.mf-popup.mf-lorebook-setup p { margin: 4px 0 10px; }
+.mf-popup .mf-lorebook-list { max-height: 200px; overflow-y: auto; margin-top: 6px; padding: 2px 8px 6px; border: 1px solid var(--SmartThemeBorderColor); border-radius: 6px; background: var(--black30a, rgba(0, 0, 0, 0.15)); }
+.mf-popup .mf-lorebook-list .checkbox_label { margin-top: 2px; }
+.mf-popup .mf-lorebook-list .checkbox_label span { overflow-wrap: anywhere; }

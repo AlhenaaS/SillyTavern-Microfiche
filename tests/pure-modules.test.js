@@ -30,6 +30,13 @@ test('textExemption is case-insensitive and tolerates inner spaces', () => {
     assert.equal(textExemption('x <!--   microfiche:keep   --> y').exempt, true);
 });
 
+test('textExemption matches the same variants hasKeepMarker accepts', () => {
+    // Same shape the lorebook-split module detects; both regexes must agree,
+    // otherwise a "kept" entry would keep its directive in the prompt.
+    assert.equal(textExemption('x <!-- microfiche : keep --> y').exempt, true);
+    assert.equal(textExemption('x <!--  microfiche :  keep  --> y').text, 'x  y');
+});
+
 test('textExemption does not match unrelated comments', () => {
     assert.equal(textExemption('x <!-- microfiche:other --> y').exempt, false);
 });

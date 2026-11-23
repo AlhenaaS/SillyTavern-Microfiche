@@ -16,6 +16,10 @@ import { tr, setLanguageMode, setDetector, applyI18n, currentLanguage } from './
 
 import { splitLorebook, entryWantsImage, stripImageMarker, hasKeepMarker } from './lib/lorebook-split.js';
 
+import { alignMergedPayload, splitMergedAtMarker } from './lib/noass.js';
+
+import { planExternalConversion, splitRunForPages } from './lib/external-convert.js';
+
 import { getCurrentLocale } from '../../../i18n.js';
 
 import { selected_world_info, world_info } from '../../../world-info.js';
@@ -59,7 +63,18 @@ const DEFAULTS = Object.freeze({
         lorebook: false
     },
     packSetup: true,
-    setupGrouping: 'merged'
+    alwaysPackSetup: false,
+    setupGrouping: 'merged',
+    external: {
+        mode: 'off',
+        excludedProfiles: [],
+        convertSystem: true,
+        convertChat: true,
+        keepLast: 0,
+        keepLastMode: 'messages',
+        minChars: 800,
+        maxPages: 24
+    }
 });
 
 const PAGE_COST = Object.freeze({
@@ -92,6 +107,10 @@ const SETUP_SYSTEM = 'Some instructions, character details and world info are wr
 const SETUP_NOTE = '[Instructions, characters and world info, as images of text. [emoji: name] represents an emoji. A ? stands for another character the font cannot draw.]';
 
 const SETUP_NOTE_PACKED = SETUP_NOTE.replace(' A ?', ' ¶ is a line break. A ?');
+
+const EXTERNAL_NOTE = '[A prompt of another extension, as images of text. Blocks start with [system], [user] or [assistant]. ¶ is a paragraph break. Read and follow it exactly as if its text were written here.]';
+
+const EXTERNAL_SYSTEM_NOTE = '[Instructions of another extension, as images of text. Blocks start with [system], [user] or [assistant]. Apply them exactly as if their text were written here.]';
 
 const GEMINI_SOURCES = [ 'makersuite', 'vertexai' ];
 
@@ -200,8 +219,13 @@ function clearActivatedEntries() {
     activatedEntries = [];
 }
 
+// A background request (summarizer, memory plugin) carries a quiet prompt and
+// its output never reaches the chat. `quietToLoud` marks the opposite: the
+// quiet prompt is only an extra instruction and the reply is a real message,
+// which is how `/impersonate <text>` and the impersonate button with a custom
+// prompt call Generate. Those are full chat prompts and must be converted.
 function onGenerationStarted(type, options) {
-    quietGeneration = type === 'quiet' || Boolean(options?.quiet_prompt);
+    quietGeneration = type === 'quiet' || (Boolean(options?.quiet_prompt) && !options?.quietToLoud);
 }
 
 function clearPendingAudit() {
@@ -301,7 +325,9 @@ function onSettingsReady(data) {
 const notified = new Set;
 
 function notify(level, key, message, once = true) {
-    if (level === 'info' && !settings().showNotifications) return;
+    // Errors break through: they mean pages failed to convert and text went
+    // instead, which the user must not miss. Infos and warnings stay polite.
+    if (level !== 'error' && !settings().showNotifications) return;
     const id = `${ctx().getCurrentChatId?.() ?? ''}:${key}`;
     // once=false: repeat on every matching request (the success toast must
     // also fire on swipes and edits, not only on the first send).
@@ -355,6 +381,14 @@ function migrateSettings(s) {
         lorebook: true
     };
     delete s.setupImages;
+    // External conversion used to skip the system prompt by default, which
+    // left the lorebook context other extensions bake into it as text. Adopt
+    // the new default once; the marker keeps a later deliberate untick from
+    // being flipped back on the next load.
+    if (s.external && typeof s.external === 'object' && !Array.isArray(s.external) && !s.external.convertSystemAdopted) {
+        s.external.convertSystemAdopted = true;
+        delete s.external.convertSystem;
+    }
 }
 
 // 'auto' follows the tavern's UI language; the detector reads it from the
@@ -385,8 +419,31 @@ function settings() {
     for (const [key, value] of Object.entries(DEFAULTS.asImages)) {
         if (typeof asImages[key] !== 'boolean') asImages[key] = value;
     }
+    // External requests: paging for what other extensions send through
+    // connection profiles. Same identity-stable treatment as asImages.
+    const external = s.external && typeof s.external === 'object' && !Array.isArray(s.external) ? s.external : (s.external = {});
+    for (const [key, value] of Object.entries(DEFAULTS.external)) {
+        if (external[key] === undefined) external[key] = value;
+    }
+    if (!Array.isArray(external.excludedProfiles)) external.excludedProfiles = [];
+    if (external.mode !== 'on') external.mode = 'off';
+    external.convertSystem = external.convertSystem === true;
+    // Settings written by an older build used `convertUser`; the chat toggle
+    // covers both roles now, so the old value carries over.
+    if (external.convertUser !== undefined) {
+        external.convertChat = external.convertUser !== false;
+        delete external.convertUser;
+    }
+    external.convertChat = external.convertChat !== false;
+    const keepLast = Math.round(Number(external.keepLast));
+    external.keepLast = Number.isFinite(keepLast) ? Math.max(0, Math.min(100, keepLast)) : DEFAULTS.external.keepLast;
+    if (external.keepLastMode !== 'chars') external.keepLastMode = 'messages';
+    const minChars = Math.round(Number(external.minChars));
+    external.minChars = Number.isFinite(minChars) ? Math.max(0, Math.min(1e6, minChars)) : DEFAULTS.external.minChars;
+    const maxPages = Math.round(Number(external.maxPages));
+    external.maxPages = Number.isFinite(maxPages) ? Math.max(1, Math.min(256, maxPages)) : DEFAULTS.external.maxPages;
     for (const [key, value] of Object.entries(DEFAULTS)) {
-        if (key !== 'asImages') s[key] ??= value;
+        if (key !== 'asImages' && key !== 'external') s[key] ??= value;
     }
     return s;
 }
@@ -597,7 +654,13 @@ globalThis.microfiche_intercept = async function(chat, contextSize, abort, type)
         messages: Array.isArray(chat) ? chat.length : -1,
         pending: waiting.size,
     });
-    if (type === 'quiet') return;
+    // Must agree with onPromptReady, which skips the swap for quiet runs: if the
+    // interceptor archived the chat here, the images would never be attached
+    // and the history would be silently dropped from the request.
+    if (type === 'quiet' || quietGeneration) {
+        debug.debug('intercept.skipped', { reason: 'quiet generation', type: String(type ?? '') });
+        return;
+    }
     try {
         clearPendingAudit();
         for (const entry of waiting.values()) entry.stale = true;
@@ -821,10 +884,9 @@ function swapArchive(data) {
         if (index === -1) continue;
         waiting.delete(marker);
         const message = data.chat[index];
+        let committed = false;
         try {
-            message.role = 'user';
-            delete message.name;
-            message.content = [ {
+            const images = [ {
                 type: 'text',
                 text: NOTE
             }, ...entry.urls.map(url => ({
@@ -836,10 +898,32 @@ function swapArchive(data) {
                     url: url
                 }
             })) ];
-            isolate(data.chat, index, { barrier: true });
+            const raw = typeof message.content === 'string' ? message.content : null;
+            const split = raw ? splitMergedAtMarker(raw, marker) : null;
+            const mergedBlob = Boolean(split && (split.before || split.after));
+            if (mergedBlob) {
+                // NoAss folded the marker and the kept messages around it into
+                // one message. Replacing that message wholesale would drop the
+                // kept text with it, so the blob is cut at the marker instead:
+                // the text before it (older messages that stayed as text) and
+                // after it (the kept tail) survive as messages of the blob's
+                // own role, and only the marker line becomes the image group.
+                const parts = [];
+                if (split.before) parts.push({ role: message.role, content: split.before });
+                parts.push({ role: 'user', content: images });
+                if (split.after) parts.push({ role: message.role, content: split.after });
+                data.chat.splice(index, 1, ...parts);
+                isolate(data.chat, index + (split.before ? 1 : 0), { barrier: true });
+            } else {
+                message.role = 'user';
+                delete message.name;
+                message.content = images;
+                isolate(data.chat, index, { barrier: true });
+            }
             pendingAudit = entry.audit;
             auditRequests.set(data.chat, entry.audit);
             if (entry.sent) lastSent = entry.sent;
+            committed = true;
             debug.info('swap.attached', {
                 marker: marker,
                 pages: entry.urls.length,
@@ -847,15 +931,20 @@ function swapArchive(data) {
                 route: routeName(),
                 model: currentModel(),
                 index: index,
+                mergedBlob: mergedBlob,
             });
             return entry.stats;
         } catch (error) {
             debug.fail('swap.failed', error, { marker: marker, pages: entry.urls.length, index: index });
             console.error('[Microfiche] Could not place the pages, sending their text instead.', error);
-            data.chat[index] = {
-                role: 'user',
-                content: entry.text
-            };
+            if (!committed) {
+                // A split blob is already re-assembled in the payload; blindly
+                // overwriting the slot now would drop the kept half with it.
+                data.chat[index] = {
+                    role: 'user',
+                    content: entry.text
+                };
+            }
             notify('error', 'swap', tr('Couldn’t attach the images, so their text went instead. Details in the browser console.'));
         }
         return null;
@@ -911,7 +1000,11 @@ function promptKinds() {
     return kinds;
 }
 
-function setupEnd(chat) {
+// Walks the prompt manager down to the chat history marker and collects the
+// setup prefix — main prompt, modules, world info, card, persona, examples —
+// flattened in payload order, mirroring how MessageCollection.getChat()
+// flattens it for the assembled prompt.
+function setupPrefixItems() {
     const prefix = [];
     let history = false;
     const walk = item => {
@@ -925,10 +1018,61 @@ function setupEnd(chat) {
         }
     };
     walk(promptManager?.messages);
+    return { prefix: prefix, history: history };
+}
+
+function setupEnd(chat) {
+    const { prefix, history } = setupPrefixItems();
     if (history && prefix.length < chat.length && prefix.every((m, i) => m.role === chat[i]?.role && m.name === chat[i]?.name && JSON.stringify(m.content) === JSON.stringify(chat[i]?.content))) return prefix.length;
     let end = 0;
     while (end < chat.length - 1 && chat[end]?.role === 'system' && typeof chat[end].content === 'string') end++;
     return end;
+}
+
+// NoAss and SillyTavern's "Squash system messages" join consecutive same-role
+// messages, folding the whole setup prefix into one system message. The
+// joined string matches no prompt, so every block inside it would degrade to
+// a generic "preset" kind and the lorebook would lose its per-entry split.
+// When the merged head is confidently the flattened prefix — same items, same
+// order, only separator whitespace between them — expand it back into
+// per-prompt messages in place; attribution downstream then works unchanged.
+// Anything that does not align stays as text, like every unattributable block.
+function expandMergedSetup(chat) {
+    if (!Array.isArray(chat) || chat.length < 2) return false;
+    const { prefix, history } = setupPrefixItems();
+    const items = prefix.filter(m => typeof m?.content === 'string' && m.content.trim());
+    if (!history || items.length < 2) return false;
+    // Squash folds same-role neighbours into merged runs; a user-role module
+    // in the middle of the preset splits the setup into several heads, so the
+    // walk aligns the whole head region against the prefix, not just the
+    // first message. Unrelated payload shapes (raw templates) never match
+    // item 0 and stay silent.
+    const aligned = alignMergedPayload(items, chat);
+    if (!aligned.ok) {
+        if (aligned.partialHead || aligned.consumedItems >= 2) {
+            debug.warn('noass.expandFailed', { prefixItems: items.length, alignedItems: aligned.consumedItems });
+            notify('warning', 'noass:expand', tr('NoAss or Squash system messages merged the setup into one block, but it could not be re-split — the block stays as text. Export the diagnostics log if this keeps happening.'));
+        }
+        return false;
+    }
+    let offset = 0;
+    let expanded = 0;
+    let heads = 0;
+    for (const { index, from, count } of aligned.plan) {
+        if (count < 2) continue; // already its own message
+        const group = items.slice(from, from + count).map(m => ({
+            role: m.role,
+            ...(m.name ? { name: m.name } : {}),
+            content: m.content
+        }));
+        chat.splice(index + offset, 1, ...group);
+        offset += group.length - 1;
+        expanded += count;
+        heads++;
+    }
+    if (!expanded) return false;
+    debug.info('noass.expanded', { messages: expanded, heads: heads });
+    return true;
 }
 
 function setupBlocks(chat) {
@@ -971,7 +1115,23 @@ function setupBlocks(chat) {
 }
 
 async function buildSetup(chat) {
+    // NoAss / squash-system-messages payloads arrive with the setup prefix
+    // folded into one message; undo that first so blocks can be attributed.
+    const expanded = expandMergedSetup(chat);
     const selected = setupBlocks(chat);
+    // Shapes, never content: roles, sizes and the kind each block received.
+    // This is what answers "why did nothing convert" when attribution misses.
+    debug.debug('setup.blocks', {
+        expanded: Boolean(expanded),
+        prefixItems: setupPrefixItems().prefix.length,
+        blocks: chat.slice(0, 30).map((m, i) => ({
+            i: i,
+            role: String(m?.role ?? '?'),
+            chars: typeof m?.content === 'string' ? m.content.length : -1,
+            kind: selected.get(i) ?? '',
+        })),
+        truncated: Math.max(0, chat.length - 30),
+    });
     if (!selected.size) return {
         ok: false,
         reason: tr('no identifiable setup blocks in the prompt')
@@ -988,6 +1148,10 @@ async function buildSetup(chat) {
         kinds: new Set
     };
     const kept = [];
+    // Groups (or keep-marked blocks) that stayed as text despite being ticked,
+    // with the reason — the Details panel lists them so a silent partial skip
+    // can no longer masquerade as "nothing happened".
+    const skippedList = [];
     // Setup pages get their own ordinals (global across the request) and carry
     // the kinds of the whole run they were packed from — a packed page can mix
     // preset/card/persona/lorebook blocks, so per-block attribution is not
@@ -1028,15 +1192,28 @@ async function buildSetup(chat) {
             lines: overhead,
             chars: overhead.join('\n').length
         });
-        if (!pages.length || unknown / Math.max(1, chars) > MAX_UNKNOWN_SHARE || imageTokens + overheadTokens >= textTokens * .8) {
-            skipped = unknown / Math.max(1, chars) > MAX_UNKNOWN_SHARE ? tr('too much of it is in letters the font lacks') : tr('too short to save anything');
+        // 'alwaysPackSetup' drops only the savings bar: the font and emptiness
+        // checks stay, because a page that cannot be drawn is never worth it.
+        // Keep-marked blocks are not listed here — keptHtml already shows them.
+        const economyOff = settings().alwaysPackSetup;
+        const tooCostly = !economyOff && imageTokens + overheadTokens >= textTokens * .8;
+        if (!pages.length || unknown / Math.max(1, chars) > MAX_UNKNOWN_SHARE || tooCostly) {
+            const reason = unknown / Math.max(1, chars) > MAX_UNKNOWN_SHARE ? tr('too much of it is in letters the font lacks') : tr('too short to save anything');
+            const kinds = [ ...new Set(group.map(g => g.kind)) ];
+            skippedList.push({ kinds: kinds, reason: reason });
+            debug.debug('setup.groupSkipped', { kinds: kinds, reason: reason, textTokens: textTokens, imageTokens: imageTokens });
+            skipped ??= reason;
             out.push(...group.map(({m: m}) => m));
             return;
         }
         const urls = await Promise.all(pages.map(lines => setupPage(lines, format)));
         const bytes = urls.reduce((sum, url) => sum + url.length, 0);
         if (imageBytes + bytes > MAX_IMAGE_BYTES) {
-            skipped = tr('the image size limit would be exceeded');
+            const reason = tr('the image size limit would be exceeded');
+            const kinds = [ ...new Set(group.map(g => g.kind)) ];
+            skippedList.push({ kinds: kinds, reason: reason });
+            debug.debug('setup.groupSkipped', { kinds: kinds, reason: reason });
+            skipped ??= reason;
             out.push(...group.map(({m: m}) => m));
             return;
         }
@@ -1072,7 +1249,16 @@ async function buildSetup(chat) {
     for (let i = 0; i < end; i++) {
         if (!selected.has(i) || ![ 'system', 'user' ].includes(chat[i].role) || typeof chat[i].content !== 'string' || chat[i].tool_calls || chat[i].tool_call_id || chat[i].signature || chat[i].reasoning) {
             await flush();
-            out.push(chat[i]);
+            // The keep marker is a directive to Microfiche, never lore: strip it
+            // even from blocks that stay untouched because attribution failed
+            // (setupEnd fallback, unknown shapes) — the model must never see it.
+            const untouched = chat[i];
+            if (untouched && [ 'system', 'user' ].includes(untouched.role) && typeof untouched.content === 'string' && !untouched.tool_calls && !untouched.tool_call_id && !untouched.signature && !untouched.reasoning) {
+                const { exempt: exempt, text: text } = textExemption(untouched.content);
+                out.push(exempt ? { ...untouched, content: text } : untouched);
+            } else {
+                out.push(untouched);
+            }
             continue;
         }
         const kind = selected.get(i);
@@ -1087,6 +1273,16 @@ async function buildSetup(chat) {
             // entries without a position (older captures) are still trusted.
             const blockEntries = activatedEntries.filter(e => e.position === undefined || e.position === 0 || e.position === 1);
             const { segments } = splitLorebook(String(chat[i].content ?? ''), blockEntries);
+            // Shapes only: which entries the splitter was offered and which of
+            // them it could not find in the block text — that is what answers
+            // "why does this one entry stay as text".
+            debug.debug('setup.lorebook', {
+                block: i,
+                chars: String(chat[i].content ?? '').length,
+                offered: blockEntries.map(e => `${e.world}#${e.uid}`),
+                attributed: segments.filter(s => s.book).map(s => `${s.book}#${s.uid}`),
+                unattributedChars: segments.filter(s => !s.book).reduce((sum, s) => sum + s.text.length, 0),
+            });
             if (segments.length) {
                 // A book missing from the selection map stays as text silently
                 // in 'selected' mode — exactly how a transferred old book looks
@@ -1107,7 +1303,6 @@ async function buildSetup(chat) {
                         });
                         continue;
                     }
-                    await flush();
                     const { exempt: exempt, text: text } = textExemption(segment.text);
                     if (hasKeepMarker(segment.text)) {
                         kept.push({
@@ -1116,7 +1311,16 @@ async function buildSetup(chat) {
                             text: String(text ?? '').split('\n').map(s => s.trim()).find(Boolean) ?? '',
                             tokens: Math.round(String(text ?? '').length / CHARS_PER_TOKEN)
                         });
+                        // Keep-marked lore stays text, but it must not split the
+                        // image run: a lone image entry stranded between
+                        // keep-marked rosters fails the per-group economy check
+                        // and degrades to text with it. The kept text goes out
+                        // in place; the open run keeps packing across it and
+                        // flushes at the block's edge like any other group.
+                        out.push({ ...chat[i], content: text });
+                        continue;
                     }
+                    await flush();
                     out.push({ ...chat[i], content: exempt ? text : segment.text });
                 }
                 continue;
@@ -1154,7 +1358,8 @@ async function buildSetup(chat) {
         return {
             ok: false,
             reason: skipped ?? tr('none of the ticked parts are in this prompt'),
-            kept: kept
+            kept: kept,
+            skipped: skippedList
         };
     }
     chat.splice(0, end, {
@@ -1188,6 +1393,7 @@ async function buildSetup(chat) {
         imageTokens: sent.imageTokens,
         kinds: order,
         kept: kept,
+        skipped: skippedList,
         pageByUrl: setupPageByUrl,
         experimental: !isGemini(currentModel())
     };
@@ -1195,11 +1401,30 @@ async function buildSetup(chat) {
 
 async function swapSetup(chat) {
     lastSetup = await buildSetup(chat);
-    if (!lastSetup.ok) return null;
+    if (!lastSetup.ok) {
+        // Reasons stay silent by design (the panel status shows them), but the
+        // diagnostics export must be able to answer "why did nothing convert".
+        // Info, not debug: it is the one event that explains a request that
+        // went out as plain text.
+        debug.info('setup.skipped', { reason: lastSetup.reason, messages: chat.length });
+        return null;
+    }
+    // The setup-side counterpart of intercept.plan: every export can answer
+    // "what did setup pack, what did it leave as text, and why" without
+    // reading the attachment map. Kinds and reasons only, never chat text.
+    const {pages: pages, textTokens: textTokens, imageTokens: imageTokens, kinds: kinds, experimental: experimental} = lastSetup;
+    debug.info('setup.plan', {
+        pages: pages,
+        textTokens: textTokens,
+        imageTokens: imageTokens,
+        kinds: kinds,
+        grouping: settings().setupGrouping,
+        alwaysPack: Boolean(settings().alwaysPackSetup),
+        skipped: (lastSetup.skipped ?? []).map(entry => ({ kinds: entry.kinds, reason: entry.reason })),
+    });
     // Recorded for the attachment order map; previews build setup on a cloned
     // prompt and never reach the audit, so they do not overwrite this.
     setupPageByUrl = lastSetup.pageByUrl;
-    const {pages: pages, textTokens: textTokens, imageTokens: imageTokens, kinds: kinds, experimental: experimental} = lastSetup;
     return {
         pages: pages,
         textTokens: textTokens,
@@ -1517,6 +1742,323 @@ function renderLorebooks() {
     }
 }
 
+// One-time per-chat lorebook picker: people forget to tick books in new chats,
+// and unticked books silently go as text. Offered on chat entry until the chat
+// was either configured or explicitly dismissed; the flag lives in the chat
+// metadata, so it dies with the chat and every new chat asks again.
+let lorebookSetupAskedFor = null;
+
+async function maybeOfferLorebookSetup() {
+    const s = settings();
+    const chatId = ctx().getCurrentChatId?.();
+    // askedFor is set only when the popup actually shows, so a bootstrap call
+    // with no chat loaded yet never blocks the later CHAT_CHANGED prompt.
+    if (!chatId || lorebookSetupAskedFor === chatId) return;
+    if (!s.enabled || !s.asImages.lorebook || quietGeneration) return;
+    const metadata = ctx().chatMetadata;
+    if (!metadata || metadata.microfiche?.lorebookSetup) return;
+    // Chat-entry rewriters (WorldInfoLocks applies its locked selection about
+    // 100ms after CHAT_CHANGED, server fetches behind that) change the active
+    // book list after the event has fired, so read-then-compare until the
+    // list settles instead of trusting the state at emission time.
+    let choices = lorebookChoices();
+    for (let waited = 0; waited < 2000; waited += 200) {
+        await new Promise(resolve => setTimeout(resolve, 200));
+        if (ctx().getCurrentChatId?.() !== chatId) return; // switched away mid-wait
+        const next = lorebookChoices();
+        if (JSON.stringify(next) === JSON.stringify(choices)) break;
+        choices = next;
+    }
+    if (!choices.length || quietGeneration) return;
+    const all = s.lorebookImages.mode === 'all';
+    debug.debug('setup.popup', {
+        chatId: chatId,
+        mode: s.lorebookImages.mode,
+        choices: choices,
+        prechecked: all ? 'all' : choices.filter(name => s.lorebookImages.books[name] === true),
+        globalSelect: [ ...(selected_world_info ?? []) ],
+    });
+    const box = $('<div class="mf-popup mf-lorebook-setup">');
+    box.append($('<h3>').text(tr('Lorebook pages for this chat')));
+    box.append($('<p>').text(tr('Pick which of the active lorebooks go as images. The rest stay as text.')));
+    const list = $('<div class="mf-lorebook-list">');
+    for (const name of choices) {
+        const input = $('<input type="checkbox">').val(name).prop('checked', all || s.lorebookImages.books[name] === true);
+        list.append($('<label class="checkbox_label">').append(input, $('<span>').text(name)));
+    }
+    box.append(list);
+    lorebookSetupAskedFor = chatId;
+    const result = await ctx().callGenericPopup(box, ctx().POPUP_TYPE.CONFIRM, '', {
+        okButton: tr('Save'),
+        cancelButton: tr('Don\'t ask in this chat'),
+    });
+    if (result === ctx().POPUP_RESULT.CANCELLED) return; // closed without a choice: ask again on the next entry
+    if (ctx().getCurrentChatId?.() !== chatId) return; // chat switched before the answer landed: drop it
+    (metadata.microfiche ??= {}).lorebookSetup = true;
+    if (result === ctx().POPUP_RESULT.AFFIRMATIVE) {
+        const picked = {};
+        let every = true;
+        for (const input of list.find('input')) {
+            picked[input.value] = input.checked;
+            every &&= input.checked;
+        }
+        // An untouched 'all' mode keeps covering books added to the chat later.
+        if (!(all && every)) {
+            s.lorebookImages.mode = 'selected';
+            Object.assign(s.lorebookImages.books, picked);
+        }
+        lastSetup = null;
+        ctx().saveSettingsDebounced();
+    }
+    ctx().saveMetadataDebounced?.();
+    refreshSoon();
+}
+
+// ---------------------------------------------------------------------------
+// External requests.
+//
+// Extensions that send their own LLM calls (Glosses, DS-Comments, anything
+// speaking through connection profiles) bypass the generation pipeline: no
+// Generate(), no PROMPT_READY, so the interceptor above never sees their
+// prompts. Their common chokepoint is ConnectionManagerRequestService
+// .sendRequest — installExternalHook wraps it, and for ticked profiles the
+// outgoing messages go as pages. Nothing else in the request is touched; any
+// failure leaves the original payload alone.
+// ---------------------------------------------------------------------------
+
+// Connection Manager stores the profiles; read defensively, the extension may
+// be disabled or the shape may change between host versions.
+function connectionProfiles() {
+    const profiles = ctx().extensionSettings?.connectionManager?.profiles;
+    return Array.isArray(profiles) ? profiles : [];
+}
+
+function externalProfileChoices() {
+    return connectionProfiles()
+        .map(p => ({
+            id: String(p?.id ?? ''),
+            name: String(p?.name ?? p?.id ?? ''),
+            api: String(p?.api ?? '')
+        }))
+        .filter(p => p.name || p.id);
+}
+
+// Profiles are NOT hand-picked: each extension deliberately chose its own
+// profile in its own settings, so Microfiche picks it up automatically — every
+// request through the wrapped sendRequest belongs to a profile some extension
+// selected. The list only excludes: a ticked-off profile keeps its text.
+function externalProfileExcluded(profileId) {
+    const profile = connectionProfiles().find(p => p?.id === profileId || p?.name === profileId);
+    const list = settings().external.excludedProfiles;
+    return list.includes(String(profileId)) || (profile ? list.includes(profile.name) : false);
+}
+
+// Pages only make sense for Chat Completion sources: a Text Completion profile
+// would receive content parts it cannot send. Mirrors what
+// ConnectionManagerRequestService.validateProfile checks before dispatching.
+function externalProfileIsChatCompletion(profileId) {
+    const profile = connectionProfiles().find(p => p?.id === profileId || p?.name === profileId);
+    const map = ctx().CONNECT_API_MAP;
+    return profile?.api && map?.[profile.api]?.selected === 'openai';
+}
+
+// Page estimate for the external splitter: wrapped line count over the page
+// rows, in fractions of a page. Fractions sum across messages; the splitter
+// adds its own join slack per chunk.
+const pagesOf = text => {
+    const n = normalize(text);
+    return n.text ? wrapPx(n.text, PAGE.usable).length / PAGE.rows : 0;
+};
+
+// Converted external blocks carry the role the message had, the way the main
+// pipeline prefixes chat names on its pages — one packed chunk can mix roles.
+const roleHead = role => `[${role === 'system' || role === 'assistant' ? role : 'user'}] `;
+
+async function convertExternalMessages(messages) {
+    const s = settings();
+    const external = s.external;
+    const plan = planExternalConversion(messages, external);
+    if (!plan.groups.length) {
+        // The whole request fell into the "leave newest as text" tail — say
+        // so instead of quietly sending everything as text.
+        if (plan.keptCount) {
+            notify('warning', 'external:keepAll', tr('The whole request fits into “Leave new messages as text” ({n}), so nothing converts. Lower that number to send the request as pages.').replace('{n}', external.keepLast));
+        }
+        return null;
+    }
+    if (plan.convertedChars < external.minChars) return null;
+    // External targets are unknown ahead of time, so unlike the main pipeline
+    // (which picks pdf/low on Gemini) the pages always go as plain PNG.
+    const format = 'png';
+    // A data-URL size per page, refined from what this request actually
+    // rendered; the byte budget sizes chunks before any canvas work.
+    let pageBytes = 0;
+    const perPageEstimate = () => pageBytes ? Math.max(pageBytes * 1.3, 2e5) : 4e5;
+    let pagesTotal = 0;
+    let bytesTotal = 0;
+    let pageBudget = external.maxPages;
+    const replacements = [];
+    for (const group of plan.groups) {
+        const items = [];
+        let cursor = group.from;
+        let groupPages = 0;
+        // The run budget is the smaller of the remaining page cap and what
+        // the image size limit can still hold at the current estimate.
+        const room = Math.min(pageBudget, Math.floor((MAX_IMAGE_BYTES - bytesTotal) / perPageEstimate()));
+        if (room <= 0) {
+            notify('warning', 'external:bytes', tr('The request did not fit the image size limit and stays as text.'));
+            continue;
+        }
+        const run = messages.slice(group.from, group.to + 1);
+        for (const chunk of splitRunForPages(run, room, pagesOf)) {
+            // The gap before the chunk keeps its original messages as text.
+            for (; cursor < group.from + chunk.from; cursor++) items.push(messages[cursor]);
+            const start = group.from + chunk.from;
+            const end = group.from + chunk.to;
+            const blocks = chunk.kind === 'split'
+                ? [ roleHead(messages[start].role) + chunk.head ]
+                : [];
+            if (chunk.kind !== 'split') {
+                for (let i = start; i <= end; i++) blocks.push(roleHead(messages[i].role) + String(messages[i].content ?? ''));
+            }
+            const { pages, chars, unknown } = layoutBlocks(blocks, { packed: true });
+            // The chunk fit the estimates, so these checks are per-chunk
+            // safety nets; a chunk that fails them falls back to its
+            // original text whole — split chunks roll back atomically.
+            if (!pages.length || unknown / Math.max(1, chars) > MAX_UNKNOWN_SHARE) {
+                notify('warning', 'external:font', tr('Too much of the request is in letters the font lacks — it stays as text.'));
+                for (; cursor <= end; cursor++) items.push(messages[cursor]);
+                continue;
+            }
+            const urls = await Promise.all(pages.map(lines => setupPage(lines, format)));
+            const bytes = urls.reduce((sum, url) => sum + url.length, 0);
+            if (bytesTotal + bytes > MAX_IMAGE_BYTES) {
+                notify('warning', 'external:bytes', tr('The request did not fit the image size limit and stays as text.'));
+                for (; cursor <= end; cursor++) items.push(messages[cursor]);
+                continue;
+            }
+            bytesTotal += bytes;
+            groupPages += pages.length;
+            pageBytes = Math.max(pageBytes, ...urls.map(u => u.length));
+            // One merged message per chunk, the way setup pages travel. Role
+            // is 'user' even when the chunk started as system: several
+            // providers reject image parts in system messages.
+            const header = messages[start]?.role === 'system' ? EXTERNAL_SYSTEM_NOTE : EXTERNAL_NOTE;
+            items.push({
+                role: 'user',
+                content: [ {
+                    type: 'text',
+                    text: header
+                }, ...urls.map(url => ({
+                    type: 'image_url',
+                    image_url: { url: url }
+                })) ]
+            });
+            if (chunk.kind === 'split' && chunk.tail !== null) {
+                items.push({ ...messages[end], content: chunk.tail });
+                notify('warning', 'external:pages', tr('The request exceeds the page limit ({n} pages) — the part that does not fit stays as text. Raise “Max pages per request” to convert more.').replace('{n}', external.maxPages));
+            }
+            cursor = end + 1;
+        }
+        for (; cursor <= group.to; cursor++) items.push(messages[cursor]);
+        if (groupPages) {
+            pageBudget -= groupPages;
+            pagesTotal += groupPages;
+            replacements.push({ start: group.from, end: group.to, items: items });
+        }
+    }
+    if (!replacements.length) return null;
+    const out = [ ...messages ];
+    // Back to front, so the earlier group indexes stay valid while splicing.
+    for (const { start, end, items } of replacements.reverse()) {
+        out.splice(start, end - start + 1, ...items);
+    }
+    debug.info('external.converted', {
+        groups: replacements.length,
+        pages: pagesTotal,
+        convertedChars: plan.convertedChars,
+        totalChars: plan.totalChars,
+        bytes: bytesTotal
+    });
+    notify('info', 'external:sent', tr('External request sent as {n} pages.').replace('{n}', pagesTotal));
+    return out;
+}
+
+function externalActive(profileId, prompt) {
+    const s = settings();
+    if (!s.enabled || s.external.mode !== 'on') return false;
+    if (!Array.isArray(prompt) || !prompt.length) return false;
+    if (externalProfileExcluded(String(profileId ?? ''))) return false;
+    if (!externalProfileIsChatCompletion(String(profileId ?? ''))) return false;
+    return true;
+}
+
+const mfExternalWrapped = Symbol('microficheExternalHook');
+
+function installExternalHook() {
+    const service = ctx().ConnectionManagerRequestService;
+    if (!service || typeof service.sendRequest !== 'function') {
+        debug.debug('external.unavailable', { reason: 'ConnectionManagerRequestService not on the context' });
+        return;
+    }
+    if (service.sendRequest[mfExternalWrapped]) return;
+    const original = service.sendRequest;
+    const wrapped = async function(profileId, prompt, ...rest) {
+        let payload = prompt;
+        try {
+            if (externalActive(profileId, prompt)) {
+                payload = await convertExternalMessages(prompt) ?? prompt;
+            }
+        } catch (error) {
+            debug.fail('external.failed', error, { profileId: String(profileId ?? '') });
+            payload = prompt;
+        }
+        return original.call(this, profileId, payload, ...rest);
+    };
+    wrapped[mfExternalWrapped] = true;
+    try {
+        service.sendRequest = wrapped;
+        debug.info('external.installed', {});
+    } catch (error) {
+        debug.fail('external.installFailed', error);
+    }
+}
+
+let shownExternalProfiles = null;
+
+function renderExternalProfiles() {
+    const s = settings();
+    const on = s.external.mode === 'on';
+    // Only the inner block hides: the title and the mode selector stay visible
+    // while off, otherwise there would be nothing to switch on with.
+    $('#mf_external_profiles_box').toggle(on);
+    if (!on) return;
+    const choices = externalProfileChoices();
+    const key = JSON.stringify([ choices.map(p => p.id), s.external.excludedProfiles ]);
+    if (key === shownExternalProfiles) return;
+    shownExternalProfiles = key;
+    const box = $('#mf_external_profiles').empty();
+    if (!choices.length) {
+        box.append($('<small>').text(tr('No connection profiles found.')));
+        return;
+    }
+    for (const profile of choices) {
+        const excluded = s.external.excludedProfiles.includes(profile.id) || s.external.excludedProfiles.includes(profile.name);
+        const input = $('<input type="checkbox">').prop('checked', !excluded);
+        input.on('change', function() {
+            const list = settings().external.excludedProfiles;
+            for (const key of [ profile.id, profile.name ]) {
+                const at = list.indexOf(key);
+                if (at !== -1) list.splice(at, 1);
+            }
+            // Unticked = excluded: that profile's requests stay as text.
+            if (!this.checked && (profile.id || profile.name)) list.push(profile.id || profile.name);
+            ctx().saveSettingsDebounced();
+        });
+        box.append($('<label class="checkbox_label">').append(input, $('<span>').text(profile.name + (profile.api ? ` · ${profile.api}` : ''))));
+    }
+}
+
 // refresh() runs on a 150 ms debounce wired to a dozen events, so it must not
 // re-touch the DOM when nothing changed. Both caches below are keyed on the
 // values that actually affect the rendered result.
@@ -1528,6 +2070,7 @@ async function refresh() {
     const s = settings();
     renderModels();
     renderLorebooks();
+    renderExternalProfiles();
     const st = await status();
     $('#mf_status').attr('data-state', st.state).attr('title', st.detail).text(st.text);
     const canPreview = s.enabled && s.asImages.chat && modelMatches();
@@ -1683,6 +2226,14 @@ function keptHtml(kept) {
     return html;
 }
 
+// Ticked prompts that stayed as text for a reason the user could not otherwise
+// see: a group that failed the savings bar or the image size budget. Keep-marked
+// blocks are excluded at the source — keptHtml already accounts for those.
+function skippedHtml(skipped) {
+    if (!Array.isArray(skipped) || !skipped.length) return '';
+    return `<p><b>${tr('Ticked prompts that stayed as text:')}</b></p><ul>${skipped.map(entry => `<li>${escapeHtml(entry.kinds.map(kind => tr(KIND_NAMES[kind] ?? kind)).join(' + '))} — ${escapeHtml(entry.reason)}</li>`).join('')}</ul>`;
+}
+
 async function showStats() {
     const c = ctx();
     const s = settings();
@@ -1717,10 +2268,12 @@ async function showStats() {
             details.push(`<p>${escapeHtml(tr('{kinds}: {text} text tokens → {image} image tokens.').replace('{kinds}', kindList(setup.kinds)).replace('{text}', exactTokens(setup.textTokens)).replace('{image}', exactTokens(setup.imageTokens)))}</p>`);
             parts.push(await gallery(tr('Setup · {n} images').replace('{n}', setup.pages), setup.lines, (i, n) => tr('Image {i} of {n} · click to see the full page').replace('{i}', i + 1).replace('{n}', n)));
             details.push(keptHtml(setup.kept));
+            details.push(skippedHtml(setup.skipped));
         } else {
             parts.push('<h4 class="mf-gallery-title">' + tr('Setup stays as text') + '</h4>');
             details.push(`<p>${escapeHtml(kindList(ticked))}: ${escapeHtml(setup.reason)}.</p>`);
             details.push(keptHtml(setup.kept));
+            details.push(skippedHtml(setup.skipped));
         }
     }
     if (running && c.chat?.length && s.asImages.chat) {
@@ -1775,6 +2328,7 @@ function bindSettings() {
     const applyLanguage = () => {
         applyI18n($('#microfiche_settings')[0]);
         renderModels();
+        renderExternalProfiles();
         syncKeepMode();
         showPayloadAudit();
         const counts = debug.counts();
@@ -1896,6 +2450,11 @@ function bindSettings() {
         lastSetup = null;
         save();
     });
+    $('#mf_setup_always').prop('checked', s.alwaysPackSetup).on('change', function() {
+        s.alwaysPackSetup = this.checked;
+        lastSetup = null;
+        save();
+    });
     $('#mf_grouping').val(s.setupGrouping).on('change', function() {
         s.setupGrouping = this.value === 'positional' ? 'positional' : 'merged';
         lastSetup = null;
@@ -1915,6 +2474,40 @@ function bindSettings() {
         lastSetup = null;
         save();
         renderLorebooks();
+    });
+    // External requests: what other extensions send through connection
+    // profiles goes as pages for the ticked profiles.
+    $('#mf_external_mode').val(s.external.mode).on('change', function() {
+        s.external.mode = this.value === 'on' ? 'on' : 'off';
+        save();
+        renderExternalProfiles();
+    });
+    $('#mf_ext_system').prop('checked', s.external.convertSystem).on('change', function() {
+        s.external.convertSystem = this.checked;
+        save();
+    });
+    $('#mf_ext_chat').prop('checked', s.external.convertChat).on('change', function() {
+        s.external.convertChat = this.checked;
+        save();
+    });
+    $('#mf_ext_keep_mode').val(s.external.keepLastMode).on('change', function() {
+        s.external.keepLastMode = this.value === 'chars' ? 'chars' : 'messages';
+        save();
+    });
+    $('#mf_ext_keep_last').val(s.external.keepLast).on('input', function() {
+        const value = Number(this.value);
+        s.external.keepLast = Number.isFinite(value) ? Math.max(0, Math.min(100, Math.round(value))) : DEFAULTS.external.keepLast;
+        save();
+    });
+    $('#mf_ext_min_chars').val(s.external.minChars).on('input', function() {
+        const value = Number(this.value);
+        s.external.minChars = Number.isFinite(value) ? Math.max(0, Math.min(1e6, Math.round(value))) : DEFAULTS.external.minChars;
+        save();
+    });
+    $('#mf_ext_max_pages').val(s.external.maxPages).on('input', function() {
+        const value = Number(this.value);
+        s.external.maxPages = Number.isFinite(value) ? Math.max(1, Math.min(64, Math.round(value))) : DEFAULTS.external.maxPages;
+        save();
     });
     $('#mf_stats').on('click', () => showStats().catch(e => console.error('[Microfiche] stats failed', e)));
     // Translate the panel and every dynamic string once the handlers exist.
@@ -1993,6 +2586,7 @@ jQuery(async () => {
     $('#extensions_settings2').append(await ctx().renderExtensionTemplateAsync(FOLDER, 'settings'));
     bindSettings();
     registerCommand();
+    installExternalHook();
     installMessageBits('#message_template');
     $('#chat .mes').each(function() {
         installMessageBits(this);
@@ -2123,6 +2717,7 @@ jQuery(async () => {
         // whole session.
         notified.clear();
         refreshSoon();
+        maybeOfferLorebookSetup();
     });
     for (const e of [ t.MESSAGE_DELETED, t.MESSAGE_EDITED ]) c.eventSource.on(e, () => {
         lastSent = null;
@@ -2138,4 +2733,7 @@ jQuery(async () => {
         });
     }
     refreshSoon();
+    // The initial chat can already be open when the extension loads; the
+    // CHAT_CHANGED listener covers the common startup path either way.
+    maybeOfferLorebookSetup();
 });
