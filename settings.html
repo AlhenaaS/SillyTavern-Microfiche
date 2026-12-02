@@ -55,15 +55,15 @@
             <div class="mf-section" id="mf_external_pick">
                 <div class="mf-section-title" data-i18n="External requests">External requests</div>
                 <div class="mf-row">
-                    <label for="mf_external_mode" data-i18n="Send other extensions' requests as pages">Send other extensions' requests as pages</label>
-                    <select id="mf_external_mode" class="text_pole" data-i18n-aria="Whether the prompts other extensions send through connection profiles go as pages" aria-label="Whether the prompts other extensions send through connection profiles go as pages">
+                    <label for="mf_external_mode" data-i18n="Send ticked extensions' requests as pages">Send ticked extensions' requests as pages</label>
+                    <select id="mf_external_mode" class="text_pole" data-i18n-aria="Whether requests attributed to ticked extensions go as pages through their own chosen profiles" aria-label="Whether requests attributed to ticked extensions go as pages through their own chosen profiles">
                         <option value="off" data-i18n="Off">Off</option>
                         <option value="on" data-i18n="On">On</option>
                     </select>
                 </div>
                 <div id="mf_external_profiles_box">
-                    <small data-i18n="Microfiche picks up the profile each extension selected in its own settings automatically — untick a profile to keep its requests as text.">Microfiche picks up the profile each extension selected in its own settings automatically — untick a profile to keep its requests as text.</small>
-                    <div id="mf_external_profiles" class="mf-models" role="group" aria-labelledby="mf_external_profiles_label"></div>
+                    <small data-i18n="Extensions choose their own connection profiles — Microfiche pages the requests of the ticked extensions through those profiles. A request is attributed to an extension by the file that sent it; anything Microfiche cannot attribute to a ticked extension always stays as text.">Extensions choose their own connection profiles — Microfiche pages the requests of the ticked extensions through those profiles. A request is attributed to an extension by the file that sent it; anything Microfiche cannot attribute to a ticked extension always stays as text.</small>
+                    <div id="mf_external_profiles" class="mf-models" role="group" data-i18n-aria="Extensions whose requests go as pages" aria-label="Extensions whose requests go as pages"></div>
                     <div class="mf-grid">
                         <label class="checkbox_label" for="mf_ext_system"><input id="mf_ext_system" type="checkbox"><span data-i18n="System prompt">System prompt</span></label>
                         <label class="checkbox_label" for="mf_ext_chat"><input id="mf_ext_chat" type="checkbox"><span data-i18n="Chat history">Chat history</span></label>
@@ -76,13 +76,14 @@
                         </select>
                         <input id="mf_ext_keep_last" class="text_pole" type="number" min="0" step="1" data-i18n-aria="How many newest messages (or characters) to keep as text" aria-label="How many newest messages (or characters) to keep as text">
                     </div>
+                    <small data-i18n="The tail counts request messages literally. Extensions that split their prompt into many small messages tolerate a tail of 1–2; extensions that pack everything into one message keep it all as text — Microfiche warns when that happens, set 0 to convert everything.">The tail counts request messages literally. Extensions that split their prompt into many small messages tolerate a tail of 1–2; extensions that pack everything into one message keep it all as text — Microfiche warns when that happens, set 0 to convert everything.</small>
                     <div class="mf-row">
                         <label for="mf_ext_min_chars" data-i18n="Skip requests under this many characters">Skip requests under this many characters</label>
                         <input id="mf_ext_min_chars" class="text_pole" type="number" min="0" step="100" data-i18n-aria="Minimum request length in characters to convert" aria-label="Minimum request length in characters to convert">
                         <label for="mf_ext_max_pages" data-i18n="Max pages per request">Max pages per request</label>
-                        <input id="mf_ext_max_pages" class="text_pole" type="number" min="1" max="256" step="1" data-i18n-aria="Maximum pages one external request may use" aria-label="Maximum pages one external request may use">
+                        <input id="mf_ext_max_pages" class="text_pole" type="number" min="1" max="64" step="1" data-i18n-aria="Maximum pages one external request may use" aria-label="Maximum pages one external request may use">
                     </div>
-                    <small data-i18n="The profile's model must accept images; Chat Completion profiles only. Anything that does not convert cleanly stays as text.">The profile's model must accept images; Chat Completion profiles only. Anything that does not convert cleanly stays as text.</small>
+                    <small data-i18n="The chosen profile's model must accept images; Chat Completion profiles only. Requests sent outside connection profiles (custom endpoints) cannot be intercepted.">The chosen profile's model must accept images; Chat Completion profiles only. Requests sent outside connection profiles (custom endpoints) cannot be intercepted.</small>
                 </div>
             </div>
 
@@ -107,6 +108,14 @@
                     </select>
                     <small id="mf_quality_note" data-i18n="Lower is cheaper but gets more wrong. Medium is the sweet spot. High gets more details right. On AI Studio and Vertex, Low goes as Medium.">Lower is cheaper but gets more wrong. Medium is the sweet spot. High gets more details right. On AI Studio and Vertex, Low goes as Medium.</small>
 
+                    <label for="mf_page_format" data-i18n="Page format">Page format</label>
+                    <select id="mf_page_format" class="text_pole">
+                        <option value="auto" data-i18n="Auto (PDF on Gemini medium/low, PNG elsewhere)">Auto (PDF on Gemini medium/low, PNG elsewhere)</option>
+                        <option value="png" data-i18n="Always PNG (for proxies without PDF support)">Always PNG (for proxies without PDF support)</option>
+                        <option value="pdf" data-i18n="Always PDF">Always PDF</option>
+                    </select>
+                    <small data-i18n="Proxies that reject PDF pages (error 415) need Always PNG — pages cost twice the tokens.">Proxies that reject PDF pages (error 415) need Always PNG — pages cost twice the tokens.</small>
+
                     <label for="mf_keep" id="mf_keep_label" data-i18n="Keep newest as text">Keep newest as text</label>
                     <div class="mf-row">
                         <select id="mf_keep_mode" class="text_pole" data-i18n-aria="Keep newest measured in tokens or messages" aria-label="Keep newest measured in tokens or messages">
@@ -122,7 +131,7 @@
                         <input id="mf_pack" type="checkbox">
                         <span data-i18n="Pack preset, card, persona and lorebook tightly">Pack preset, card, persona and lorebook tightly</span>
                     </label>
-                    <small data-i18n="Off keeps their line breaks, on more images.">Off keeps their line breaks, on more images.</small>
+                    <small data-i18n="On: prose lines glue together, lists and headers keep their own lines. Off: every source line starts a new line (more images).">On: prose lines glue together, lists and headers keep their own lines. Off: every source line starts a new line (more images).</small>
 
                     <label class="checkbox_label" for="mf_setup_always">
                         <input id="mf_setup_always" type="checkbox">

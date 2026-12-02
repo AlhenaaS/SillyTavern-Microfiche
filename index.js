@@ -20,6 +20,8 @@ import { alignMergedPayload, splitMergedAtMarker } from './lib/noass.js';
 
 import { planExternalConversion, splitRunForPages } from './lib/external-convert.js';
 
+import { senderFromStack } from './lib/external-sender.js';
+
 import { getCurrentLocale } from '../../../i18n.js';
 
 import { selected_world_info, world_info } from '../../../world-info.js';
@@ -50,6 +52,7 @@ const DEFAULTS = Object.freeze({
     showSavings: false,
     showNotifications: false,
     detail: 'medium',
+    pageFormat: 'auto',
     language: 'auto',
     lorebookImages: {
         mode: 'all',
@@ -67,10 +70,11 @@ const DEFAULTS = Object.freeze({
     setupGrouping: 'merged',
     external: {
         mode: 'off',
-        excludedProfiles: [],
+        enabledExtensions: [],
+        observed: {},
         convertSystem: true,
         convertChat: true,
-        keepLast: 0,
+        keepLast: 1,
         keepLastMode: 'messages',
         minChars: 800,
         maxPages: 24
@@ -389,6 +393,24 @@ function migrateSettings(s) {
         s.external.convertSystemAdopted = true;
         delete s.external.convertSystem;
     }
+    // External conversion v2 selects EXTENSIONS, not profiles: requests are
+    // attributed to the calling extension by its stack, so profile
+    // exclusions are meaningless. The keep-last tail also proved misleading:
+    // side-channel extensions either split the prompt into many messages
+    // (DS-Comments) or pack everything into one blob (Glosses), so a nonzero
+    // tail can silently keep the whole request as text. Long messages over
+    // longTailChars never hold a tail slot, which fixes the blob case, but
+    // the safest default is still 0 — the user raises it knowingly. Reset
+    // once; the marker keeps a later deliberate choice.
+    const ext = s.external;
+    if (ext && typeof ext === 'object' && !Array.isArray(ext) && !ext.v2) {
+        ext.v2 = true;
+        delete ext.profiles;
+        delete ext.keepLastUser;
+        delete ext.excludedProfiles;
+        ext.keepLast = 0;
+        ext.keepLastMode = 'messages';
+    }
 }
 
 // 'auto' follows the tavern's UI language; the detector reads it from the
@@ -425,8 +447,16 @@ function settings() {
     for (const [key, value] of Object.entries(DEFAULTS.external)) {
         if (external[key] === undefined) external[key] = value;
     }
-    if (!Array.isArray(external.excludedProfiles)) external.excludedProfiles = [];
     if (external.mode !== 'on') external.mode = 'off';
+    // Extensions whose requests convert; unknown senders always stay as text.
+    if (!Array.isArray(external.enabledExtensions)) external.enabledExtensions = [];
+    external.enabledExtensions = [ ...new Set(external.enabledExtensions.filter(x => typeof x === 'string' && x)) ];
+    // Extension -> { profile, count, at }; a memory of who called, never of
+    // what they sent.
+    if (!external.observed || typeof external.observed !== 'object' || Array.isArray(external.observed)) external.observed = {};
+    for (const [folder, info] of Object.entries(external.observed)) {
+        if (!folder || !info || typeof info !== 'object') delete external.observed[folder];
+    }
     external.convertSystem = external.convertSystem === true;
     // Settings written by an older build used `convertUser`; the chat toggle
     // covers both roles now, so the old value carries over.
@@ -441,7 +471,7 @@ function settings() {
     const minChars = Math.round(Number(external.minChars));
     external.minChars = Number.isFinite(minChars) ? Math.max(0, Math.min(1e6, minChars)) : DEFAULTS.external.minChars;
     const maxPages = Math.round(Number(external.maxPages));
-    external.maxPages = Number.isFinite(maxPages) ? Math.max(1, Math.min(256, maxPages)) : DEFAULTS.external.maxPages;
+    external.maxPages = Number.isFinite(maxPages) ? Math.max(1, Math.min(64, maxPages)) : DEFAULTS.external.maxPages;
     for (const [key, value] of Object.entries(DEFAULTS)) {
         if (key !== 'asImages' && key !== 'external') s[key] ??= value;
     }
@@ -456,6 +486,10 @@ const setupOn = () => SETUP_KINDS.some(kind => settings().asImages[kind]);
 
 function pageFormat() {
     if (!isGemini(currentModel())) return 'png';
+    // A proxy can reject PDF pages with 415 (supported media: PNG, JPEG,
+    // WebP...): the explicit format override keeps those setups working.
+    const forced = settings().pageFormat;
+    if (forced === 'png' || forced === 'pdf') return forced;
     const detail = settings().detail;
     if (detail === 'high') return 'png';
     if (detail === 'low' && !GEMINI_SOURCES.includes(oai().chat_completion_source)) return 'low';
@@ -476,6 +510,22 @@ function pageCost(format = pageFormat()) {
     if (isGemini(currentModel())) return PAGE_COST[format];
     const value = Number(experimentalConfig()?.pageTokens);
     return Number.isFinite(value) && value >= 1 ? Math.min(1e5, Math.round(value)) : 1500;
+}
+
+// One outgoing page part. PNG pages travel as `image_url` parts everywhere.
+// PDF pages are `application/pdf` data URLs: every OpenAI-compatible proxy
+// rejects them inside `image_url` (400 "image_url must resolve to a valid
+// image/* file"), so on non-Google transports they ride the standard OpenAI
+// file part instead — `{type:'file', file:{file_data}}` — which Gemini-backed
+// providers accept and convert to inline_data themselves. Native Google
+// sources (makersuite/vertexai) get image_url regardless: the host's
+// convertGooglePrompt turns any data URL into inlineData, and the Responses
+// audit path keys on the url, not the part shape.
+function pagePart(url, format) {
+    if (format === 'pdf' && !GEMINI_SOURCES.includes(oai().chat_completion_source)) {
+        return { type: 'file', file: { filename: 'page.pdf', file_data: url } };
+    }
+    return { type: 'image_url', image_url: { url: url } };
 }
 
 function modelMatches() {
@@ -829,13 +879,13 @@ function roleView(chat) {
 // Gemini user/system pairing intact.
 const imageGroupBarrier = new WeakSet();
 
-function isolate(chat, index, { barrier = false } = {}) {
+function isolate(chat, index, { barrier = false, floor = 0 } = {}) {
     const role = roleView(chat);
     if (role(index) !== 'user') return;
-    const mergeable = i => role(i) === 'user' && !chat[i]?.tool_calls && !chat[i]?.tool_call_id && !imageGroupBarrier.has(chat[i]);
+    const mergeable = i => i >= floor && role(i) === 'user' && !chat[i]?.tool_calls && !chat[i]?.tool_call_id && !imageGroupBarrier.has(chat[i]);
     let from = index;
     let to = index;
-    while (from > 0 && mergeable(from - 1)) from--;
+    while (from > floor && mergeable(from - 1)) from--;
     while (to < chat.length - 1 && mergeable(to + 1)) to++;
     if (from === to && !barrier) return;
     const c = ctx();
@@ -889,15 +939,13 @@ function swapArchive(data) {
             const images = [ {
                 type: 'text',
                 text: NOTE
-            }, ...entry.urls.map(url => ({
+            }, ...entry.urls.map(url => entry.format === 'low' ? {
                 type: 'image_url',
-                image_url: entry.format === 'low' ? {
+                image_url: {
                     url: url,
                     detail: 'low'
-                } : {
-                    url: url
                 }
-            })) ];
+            } : pagePart(url, entry.format)) ];
             const raw = typeof message.content === 'string' ? message.content : null;
             const split = raw ? splitMergedAtMarker(raw, marker) : null;
             const mergedBlob = Boolean(split && (split.before || split.after));
@@ -913,12 +961,12 @@ function swapArchive(data) {
                 parts.push({ role: 'user', content: images });
                 if (split.after) parts.push({ role: message.role, content: split.after });
                 data.chat.splice(index, 1, ...parts);
-                isolate(data.chat, index + (split.before ? 1 : 0), { barrier: true });
+                isolate(data.chat, index + (split.before ? 1 : 0), { barrier: true, floor: archiveFloor(data.chat, index) });
             } else {
                 message.role = 'user';
                 delete message.name;
                 message.content = images;
-                isolate(data.chat, index, { barrier: true });
+                isolate(data.chat, index, { barrier: true, floor: archiveFloor(data.chat, index) });
             }
             pendingAudit = entry.audit;
             auditRequests.set(data.chat, entry.audit);
@@ -1027,6 +1075,22 @@ function setupEnd(chat) {
     let end = 0;
     while (end < chat.length - 1 && chat[end]?.role === 'system' && typeof chat[end].content === 'string') end++;
     return end;
+}
+
+// On Google transports SillyTavern re-maps system roles to user before the
+// interceptor sees the payload, and the setup prefix then looks like user
+// messages. isolate() merges a fresh image group with every adjacent user
+// message, so without a floor it would swallow the whole prefix — card,
+// persona and lorebook text would ride INSIDE an image message as text parts
+// and the setup pass that runs afterwards would find nothing to attribute
+// (the "Google Studio converts less than custom" report). The floor is the
+// setup boundary computed on the CURRENT payload: where the prefix ends and
+// the archive begins.
+function archiveFloor(chat, at) {
+    const end = setupEnd(chat);
+    // Only guard the boundary when it sits before the marker; inside the
+    // history the older-text + group merge stays allowed.
+    return end > 0 && end <= at ? end : 0;
 }
 
 // NoAss and SillyTavern's "Squash system messages" join consecutive same-role
@@ -1230,15 +1294,13 @@ async function buildSetup(chat) {
             content: [ {
                 type: 'text',
                 text: note
-            }, ...urls.map(url => ({
+            }, ...urls.map(url => format === 'low' ? {
                 type: 'image_url',
-                image_url: format === 'low' ? {
+                image_url: {
                     url: url,
                     detail: 'low'
-                } : {
-                    url: url
                 }
-            })) ],
+            } : pagePart(url, format)) ],
             mfSetup: true
         });
         sent.pages.push(...pages);
@@ -1669,8 +1731,17 @@ function renderExperimentalModel() {
     $('#mf_experimental_cost_row').toggle(other && enabled);
     const input = $('#mf_experimental_cost');
     if (document.activeElement !== input[0]) input.val(pageCost());
-    $('#mf_detail').prop('disabled', other);
-    $('#mf_quality_note').text(other ? tr('Other models use PNG images. The quality settings and savings above apply to Gemini.') : tr('Lower is cheaper but gets more wrong. Medium is the sweet spot. High gets more details right. On AI Studio and Vertex, Low goes as Medium.'));
+    // Quality only picks the page format (PNG/PDF/detail:low). With an
+    // explicit format override nothing is left for it to decide — say so
+    // instead of letting the select pretend to matter.
+    const forced = settings().pageFormat === 'png' || settings().pageFormat === 'pdf';
+    $('#mf_detail').prop('disabled', other || forced);
+    $('#mf_page_format').prop('disabled', other);
+    $('#mf_quality_note').text(other
+        ? tr('Other models use PNG images. The quality settings and savings above apply to Gemini.')
+        : forced
+            ? tr('Pages always go as {format} — quality no longer changes anything.').replace('{format}', settings().pageFormat.toUpperCase())
+            : tr('Lower is cheaper but gets more wrong. Medium is the sweet spot. High gets more details right. On AI Studio and Vertex, Low goes as Medium.'));
 }
 
 function renderModels() {
@@ -1843,14 +1914,52 @@ function externalProfileChoices() {
         .filter(p => p.name || p.id);
 }
 
-// Profiles are NOT hand-picked: each extension deliberately chose its own
-// profile in its own settings, so Microfiche picks it up automatically — every
-// request through the wrapped sendRequest belongs to a profile some extension
-// selected. The list only excludes: a ticked-off profile keeps its text.
-function externalProfileExcluded(profileId) {
-    const profile = connectionProfiles().find(p => p?.id === profileId || p?.name === profileId);
-    const list = settings().external.excludedProfiles;
-    return list.includes(String(profileId)) || (profile ? list.includes(profile.name) : false);
+// The candidate list for the extensions picker: every third-party extension
+// the host has installed. The discover response is names only; display names
+// come from each manifest, fetched tolerantly (a missing or broken manifest
+// just means the folder name shows instead).
+let discoverPromise = null;
+
+function discoverExtensions() {
+    discoverPromise ??= fetch('/api/extensions/discover')
+        .then(r => r.ok ? r.json() : [])
+        .then(list => Array.isArray(list) ? list : [])
+        .then(list => list.filter(x => x?.type === 'local' && typeof x?.name === 'string' && x.name.startsWith('third-party/')).map(x => x.name.slice('third-party/'.length)))
+        .catch(() => {
+            // A failed discover is not fatal: observed senders still list.
+            discoverPromise = null;
+            return [];
+        });
+    return discoverPromise;
+}
+
+// Human-readable label for an extension folder: the manifest's display_name
+// when reachable, otherwise the folder name with a common repo prefix
+// stripped (SillyTavern-DS-Comments → DS Comments reads better).
+function extensionLabel(folder, manifest) {
+    const display = String(manifest?.display_name ?? '').trim();
+    if (display) return display;
+    return folder.replace(/^SillyTavern-/, '').replace(/-/g, ' ');
+}
+
+async function extensionChoices() {
+    const known = await discoverExtensions();
+    // Observed senders are always candidates, even when discover failed:
+    // their folders are proven by a real request's stack.
+    const folders = [ ...new Set([ ...known, ...Object.keys(settings().external.observed) ]) ];
+    return Promise.all(folders.map(async folder => ({
+        folder: folder,
+        label: extensionLabel(folder, await manifestOf(folder)),
+        observed: settings().external.observed[folder] ?? null,
+    })));
+}
+
+function manifestOf(folder) {
+    try {
+        return Promise.resolve(ctx().getExtensionManifest?.(`third-party/${folder}`) ?? null);
+    } catch {
+        return Promise.resolve(null);
+    }
 }
 
 // Pages only make sense for Chat Completion sources: a Text Completion profile
@@ -1874,7 +1983,7 @@ const pagesOf = text => {
 // pipeline prefixes chat names on its pages — one packed chunk can mix roles.
 const roleHead = role => `[${role === 'system' || role === 'assistant' ? role : 'user'}] `;
 
-async function convertExternalMessages(messages) {
+async function convertExternalMessages(sender, messages) {
     const s = settings();
     const external = s.external;
     const plan = planExternalConversion(messages, external);
@@ -1882,11 +1991,25 @@ async function convertExternalMessages(messages) {
         // The whole request fell into the "leave newest as text" tail — say
         // so instead of quietly sending everything as text.
         if (plan.keptCount) {
-            notify('warning', 'external:keepAll', tr('The whole request fits into “Leave new messages as text” ({n}), so nothing converts. Lower that number to send the request as pages.').replace('{n}', external.keepLast));
+            notify('warning', 'external:keepAll', tr('The request from {ext} fits into “Leave new messages as text” ({n}), so nothing converts. Lower that number to send the request as pages.').replace('{ext}', sender).replace('{n}', external.keepLast));
         }
         return null;
     }
     if (plan.convertedChars < external.minChars) return null;
+    // Extensions differ in prompt anatomy: DS-Comments splits into many
+    // small messages, Glosses packs everything into one blob. A tail set for
+    // one shape can silently keep most of the other's request as text —
+    // surface that instead of guessing which message is "the task".
+    if (plan.totalChars > 0 && plan.keptChars > plan.convertedChars) {
+        debug.warn('external.tailHeavy', {
+            sender: sender,
+            keptChars: plan.keptChars,
+            convertedChars: plan.convertedChars,
+            keepLast: external.keepLast,
+            keepLastMode: external.keepLastMode,
+        });
+        notify('warning', 'external:tailHeavy', tr('{ext}: the text tail keeps more than it converts ({kept} of {total} characters). The extension packs its context into few large messages — lower “Leave new messages as text” if that is not what you want.').replace('{ext}', sender).replace('{kept}', plan.keptChars.toLocaleString()).replace('{total}', plan.totalChars.toLocaleString()));
+    }
     // External targets are unknown ahead of time, so unlike the main pipeline
     // (which picks pdf/low on Gemini) the pages always go as plain PNG.
     const format = 'png';
@@ -1949,10 +2072,7 @@ async function convertExternalMessages(messages) {
                 content: [ {
                     type: 'text',
                     text: header
-                }, ...urls.map(url => ({
-                    type: 'image_url',
-                    image_url: { url: url }
-                })) ]
+                }, ...urls.map(url => pagePart(url, 'png')) ]
             });
             if (chunk.kind === 'split' && chunk.tail !== null) {
                 items.push({ ...messages[end], content: chunk.tail });
@@ -1974,23 +2094,55 @@ async function convertExternalMessages(messages) {
         out.splice(start, end - start + 1, ...items);
     }
     debug.info('external.converted', {
+        sender: sender,
         groups: replacements.length,
         pages: pagesTotal,
         convertedChars: plan.convertedChars,
         totalChars: plan.totalChars,
         bytes: bytesTotal
     });
-    notify('info', 'external:sent', tr('External request sent as {n} pages.').replace('{n}', pagesTotal));
+    notify('info', 'external:sent', tr('Request from {ext} sent as {n} pages.').replace('{ext}', sender).replace('{n}', pagesTotal), false);
     return out;
 }
 
-function externalActive(profileId, prompt) {
+// This extension's own folder name: the wrapper's frames belong to it, so
+// attribution must skip them to find the caller behind the hook.
+const SELF_FOLDER = new URL('.', import.meta.url).pathname.split('/scripts/extensions/third-party/')[1]?.split('/')[0] ?? '';
+
+function externalActive(sender, profileId, prompt) {
     const s = settings();
     if (!s.enabled || s.external.mode !== 'on') return false;
+    // Unknown senders never convert: without a name there is no ticked
+    // extension to authorize the request, and guessing would page prompts
+    // nothing asked to page.
+    if (!sender) return false;
     if (!Array.isArray(prompt) || !prompt.length) return false;
-    if (externalProfileExcluded(String(profileId ?? ''))) return false;
+    if (!s.external.enabledExtensions.includes(sender)) return false;
     if (!externalProfileIsChatCompletion(String(profileId ?? ''))) return false;
     return true;
+}
+
+// Folders of every installed third-party extension, for stack attribution.
+// Refreshed when the panel is opened; attribution between refreshes uses the
+// last list, and a just-installed extension only needs its folder name —
+// which the discover list supplies the next time it is read.
+let knownThirdParty = new Set;
+
+async function refreshKnownThirdParty() {
+    const known = await discoverExtensions();
+    if (known.length) knownThirdParty = new Set(known);
+    return knownThirdParty;
+}
+
+function noteObserved(sender, profileId) {
+    const observed = settings().external.observed;
+    const entry = observed[sender] ?? (observed[sender] = { profile: '', count: 0, at: 0 });
+    entry.profile = String(profileId ?? '');
+    entry.count = (Number(entry.count) || 0) + 1;
+    entry.at = Date.now();
+    // Renderers read observed on the next refresh; the settings write is
+    // debounced by the host.
+    ctx().saveSettingsDebounced();
 }
 
 const mfExternalWrapped = Symbol('microficheExternalHook');
@@ -2004,10 +2156,18 @@ function installExternalHook() {
     if (service.sendRequest[mfExternalWrapped]) return;
     const original = service.sendRequest;
     const wrapped = async function(profileId, prompt, ...rest) {
+        // The stack is captured synchronously at entry: after the first await
+        // the caller's frames are gone.
+        const stack = new Error().stack;
         let payload = prompt;
         try {
-            if (externalActive(profileId, prompt)) {
-                payload = await convertExternalMessages(prompt) ?? prompt;
+            const sender = senderFromStack(stack, knownThirdParty, { self: SELF_FOLDER });
+            debug.debug('external.call', { sender: sender, profileId: String(profileId ?? ''), known: knownThirdParty.size });
+            if (sender) noteObserved(sender, profileId);
+            if (externalActive(sender, profileId, prompt)) {
+                payload = await convertExternalMessages(sender, prompt) ?? prompt;
+            } else if (sender && settings().enabled && settings().external.mode === 'on') {
+                debug.debug('external.skipped', { sender: sender, reason: settings().external.enabledExtensions.includes(sender) ? 'notChatCompletion' : 'unticked' });
             }
         } catch (error) {
             debug.fail('external.failed', error, { profileId: String(profileId ?? '') });
@@ -2024,38 +2184,45 @@ function installExternalHook() {
     }
 }
 
-let shownExternalProfiles = null;
+let shownExternalExtensions = null;
 
-function renderExternalProfiles() {
+async function renderExternalExtensions() {
     const s = settings();
     const on = s.external.mode === 'on';
     // Only the inner block hides: the title and the mode selector stay visible
     // while off, otherwise there would be nothing to switch on with.
     $('#mf_external_profiles_box').toggle(on);
     if (!on) return;
-    const choices = externalProfileChoices();
-    const key = JSON.stringify([ choices.map(p => p.id), s.external.excludedProfiles ]);
-    if (key === shownExternalProfiles) return;
-    shownExternalProfiles = key;
+    // Attribution needs the discover list too; one fetch feeds both.
+    refreshKnownThirdParty();
+    const choices = await extensionChoices();
+    // Observed senders first (newest request on top), the rest by label.
+    choices.sort((a, b) => (b.observed?.at ?? 0) - (a.observed?.at ?? 0) || a.label.localeCompare(b.label));
+    const key = JSON.stringify([ choices.map(c => [ c.folder, c.label, c.observed?.at ?? 0, c.observed?.count ?? 0 ]), s.external.enabledExtensions ]);
+    if (key === shownExternalExtensions) return;
+    shownExternalExtensions = key;
     const box = $('#mf_external_profiles').empty();
     if (!choices.length) {
-        box.append($('<small>').text(tr('No connection profiles found.')));
+        box.append($('<small>').text(tr('No third-party extensions found.')));
         return;
     }
-    for (const profile of choices) {
-        const excluded = s.external.excludedProfiles.includes(profile.id) || s.external.excludedProfiles.includes(profile.name);
-        const input = $('<input type="checkbox">').prop('checked', !excluded);
+    for (const choice of choices) {
+        const enabled = s.external.enabledExtensions.includes(choice.folder);
+        const input = $('<input type="checkbox">').prop('checked', enabled);
         input.on('change', function() {
-            const list = settings().external.excludedProfiles;
-            for (const key of [ profile.id, profile.name ]) {
-                const at = list.indexOf(key);
-                if (at !== -1) list.splice(at, 1);
-            }
-            // Unticked = excluded: that profile's requests stay as text.
-            if (!this.checked && (profile.id || profile.name)) list.push(profile.id || profile.name);
+            const list = settings().external.enabledExtensions;
+            const at = list.indexOf(choice.folder);
+            if (this.checked && at === -1) list.push(choice.folder);
+            if (!this.checked && at !== -1) list.splice(at, 1);
             ctx().saveSettingsDebounced();
         });
-        box.append($('<label class="checkbox_label">').append(input, $('<span>').text(profile.name + (profile.api ? ` · ${profile.api}` : ''))));
+        const when = choice.observed?.at
+            ? new Date(choice.observed.at).toLocaleTimeString(currentLanguage() === 'ru' ? 'ru-RU' : 'en-US', { hour: '2-digit', minute: '2-digit' })
+            : null;
+        const hint = choice.observed
+            ? `${choice.observed.profile ? `${tr('profile')} · ` : ''}${tr('{n} requests').replace('{n}', choice.observed.count)}${when ? ` · ${when}` : ''}`
+            : tr('no requests observed');
+        box.append($('<label class="checkbox_label">').append(input, $('<span>').text(`${choice.label} (${hint})`)));
     }
 }
 
@@ -2070,7 +2237,7 @@ async function refresh() {
     const s = settings();
     renderModels();
     renderLorebooks();
-    renderExternalProfiles();
+    renderExternalExtensions();
     const st = await status();
     $('#mf_status').attr('data-state', st.state).attr('title', st.detail).text(st.text);
     const canPreview = s.enabled && s.asImages.chat && modelMatches();
@@ -2328,7 +2495,7 @@ function bindSettings() {
     const applyLanguage = () => {
         applyI18n($('#microfiche_settings')[0]);
         renderModels();
-        renderExternalProfiles();
+        renderExternalExtensions();
         syncKeepMode();
         showPayloadAudit();
         const counts = debug.counts();
@@ -2437,6 +2604,10 @@ function bindSettings() {
         s.detail = [ 'low', 'high' ].includes(this.value) ? this.value : 'medium';
         save();
     });
+    $('#mf_page_format').val(s.pageFormat ?? 'auto').on('change', function() {
+        s.pageFormat = [ 'png', 'pdf' ].includes(this.value) ? this.value : 'auto';
+        save();
+    });
     $('#mf_notifications').prop('checked', s.showNotifications).on('change', function() {
         s.showNotifications = this.checked;
         save();
@@ -2475,12 +2646,13 @@ function bindSettings() {
         save();
         renderLorebooks();
     });
-    // External requests: what other extensions send through connection
-    // profiles goes as pages for the ticked profiles.
+    // External requests: requests attributed to ticked extensions (by the
+    // calling file in the request stack) go as pages through those
+    // extensions' own chosen profiles.
     $('#mf_external_mode').val(s.external.mode).on('change', function() {
         s.external.mode = this.value === 'on' ? 'on' : 'off';
         save();
-        renderExternalProfiles();
+        renderExternalExtensions();
     });
     $('#mf_ext_system').prop('checked', s.external.convertSystem).on('change', function() {
         s.external.convertSystem = this.checked;

@@ -13,6 +13,7 @@ import * as lang from '../lib/lang.js';
 import * as lorebookSplit from '../lib/lorebook-split.js';
 import * as noass from '../lib/noass.js';
 import * as externalConvert from '../lib/external-convert.js';
+import * as externalSender from '../lib/external-sender.js';
 import * as render from '../lib/render.js';
 import * as font from '../lib/font.js';
 import * as emoji from '../lib/emoji.js';
@@ -45,6 +46,7 @@ const LIB_MODULES = {
     './lib/lorebook-split.js': lorebookSplit,
     './lib/noass.js': noass,
     './lib/external-convert.js': externalConvert,
+    './lib/external-sender.js': externalSender,
     './lib/render.js': render,
     './lib/font.js': font,
     './lib/emoji.js': emoji,
@@ -93,6 +95,12 @@ function host() {
         chatCompletionSettings: { chat_completion_source: 'custom' },
         extensionSettings: { microfiche: {
             keepMode: 'messages', keepMessages: 3,
+            // The sandbox emulates a native Google transport: auto pageFormat
+            // on a custom source now resolves to png, whose doubled page cost
+            // changes the economy decisions (setup skip thresholds, archive
+            // sizing) these tests were calibrated against. Pin the pdf pages
+            // these fixtures were built around.
+            pageFormat: 'pdf',
             asImages: { chat: true, preset: false, card: false, persona: false, lorebook: false },
             lorebookImages: { mode: 'all', books: {} },
         } },
@@ -153,7 +161,9 @@ test('old ordering reproduces text duplication after structuredClone', async () 
     await h.api.swapArchive(data);
     const report = audit.auditPayload(data.chat, archived);
     assert.equal(report.archivedTextMatches, archived.length);
-    assert.ok(report.imageParts > 0);
+    // PDF pages travel as file parts on a custom source (pagePart), PNG as
+    // image parts — count the pages, not the part shape.
+    assert.ok(report.imageParts + report.fileParts > 0);
 });
 
 test('configured order runs cloning before archive and preserves the three-message tail', async () => {
@@ -170,7 +180,8 @@ test('configured order runs cloning before archive and preserves the three-messa
     await h.api.swapArchive(data);
     const report = audit.auditPayload(data.chat, archived, original.slice(-3).map(m => m.mes));
     assert.equal(report.archivedTextMatches, 0);
-    assert.ok(report.imageParts > 0);
+    // Pages may ride image_url or file parts depending on the page format.
+    assert.ok(report.imageParts + report.fileParts > 0);
     for (const message of original.slice(-3)) assert.ok(data.chat.some(m => audit.textOf(m).includes(message.mes)));
     assert.equal(original.length - archived.length, 3);
 });
@@ -220,7 +231,7 @@ test('before-send audit detects removed attachments for the correlated array', a
     // A successful swap must leave its event: the lost-images report of
     // 0.4.0 was caused by this call dying before any debug event existed.
     assert.ok(h.log.entries().some(e => e.event === 'swap.attached'), 'swap.attached is logged');
-    for (const m of data.chat) if (Array.isArray(m.content)) m.content = m.content.filter(p => p.type !== 'image_url');
+    for (const m of data.chat) if (Array.isArray(m.content)) m.content = m.content.filter(p => p.type !== 'image_url' && p.type !== 'file');
     h.api.onSettingsReady({ type: 'normal', model: 'gemini-test', messages: data.chat });
     assert.ok(h.api.getLatest().missingAttachments > 0);
 });
@@ -374,7 +385,9 @@ function setupFixture(grouping = 'merged', { short = false } = {}) {
 }
 
 function imageMessages(chat) {
-    return chat.filter(m => Array.isArray(m.content) && m.content.some(p => p?.type === 'image_url'));
+    // Page groups ride image_url (PNG, low) or file (PDF on a custom source)
+    // parts; group identity is "carries page media", not the part shape.
+    return chat.filter(m => Array.isArray(m.content) && m.content.some(p => p?.type === 'image_url' || p?.type === 'file'));
 }
 
 test('merged setup grouping keeps adjacent selected prompts in one image group', async () => {
@@ -392,8 +405,8 @@ test('positional setup grouping keeps adjacent selected prompts in separate grou
     assert.equal(groups.length, 2);
     assert.equal(groups[0].role, 'user');
     assert.equal(groups[1].role, 'user');
-    assert.ok(groups[0].content.some(p => p?.type === 'image_url'));
-    assert.ok(groups[1].content.some(p => p?.type === 'image_url'));
+    assert.ok(groups[0].content.some(p => p?.type === 'image_url' || p?.type === 'file'));
+    assert.ok(groups[1].content.some(p => p?.type === 'image_url' || p?.type === 'file'));
     assert.equal(chat.findIndex(m => m === groups[0]) < chat.findIndex(m => m === groups[1]), true);
     const rendered = result.lines.map(page => page.join('\n')).join('\n');
     assert.match(rendered, /FIRST/);
@@ -455,9 +468,10 @@ test('post-history setup prompt survives payload decoration and stays in place',
     assert.match(rendered, /After block/);
     const historyGroup = chat.find(m => Array.isArray(m.content) && m.content.some(p => p?.type === 'text' && p.text.includes('Recent history')));
     assert.ok(historyGroup, 'history remains in the payload');
-    assert.ok(historyGroup.content.some(p => p?.type === 'image_url'), 'post-history image remains attached after history');
+    const isPagePart = p => p?.type === 'image_url' || p?.type === 'file';
+    assert.ok(historyGroup.content.some(isPagePart), 'post-history page remains attached after history');
     const historyPart = historyGroup.content.findIndex(p => p?.type === 'text' && p.text.includes('Recent history'));
-    const imagePart = historyGroup.content.findIndex(p => p?.type === 'image_url');
+    const imagePart = historyGroup.content.findIndex(isPagePart);
     assert.ok(historyPart < imagePart, 'post-history attachment follows the history text');
 });
 
@@ -517,7 +531,7 @@ test('swapArchive on a NoAss blob keeps the kept text around the marker', async 
         assert.ok(text.includes(m.mes.trim()), `kept message survives: ${m.mes.slice(0, 24)}`);
     }
     const report = audit.auditPayload(data.chat, archived);
-    assert.ok(report.imageParts > 0, 'archive pages attached');
+    assert.ok(report.imageParts + report.fileParts > 0, 'archive pages attached');
     const tail = data.chat.find(m => m.role === 'assistant' && audit.textOf(m).includes(live.at(-1).mes.trim()));
     assert.ok(tail, 'the kept tail stays a message of the blob role');
 });
@@ -537,5 +551,5 @@ test('swapArchive on a NoAss blob keeps text on both sides of the marker', async
     assert.ok(text.includes(tail), 'the kept tail after the marker survives');
     assert.doesNotMatch(text, /⟦MICROFICHE_/, 'the marker is gone from the payload');
     const report = audit.auditPayload(data.chat, archived);
-    assert.ok(report.imageParts > 0, 'archive pages attached between the two text halves');
+    assert.ok(report.imageParts + report.fileParts > 0, 'archive pages attached between the two text halves');
 });

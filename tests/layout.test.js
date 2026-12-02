@@ -151,6 +151,47 @@ test('layoutBlocks packs blocks into pages within the row budget', () => {
     assert.equal(unknown, 0);
 });
 
+test('packed layout keeps structural lines on their own page lines', () => {
+    const roster = Array.from({ length: 10 }, (_, i) => `• Teacher number ${i} teaches subject ${i} and has a reasonably long description of duties and habits`.repeat(1));
+    const prose = 'A long prose paragraph without any structure. '.repeat(12);
+    const { pages } = layoutBlocks([roster.join('\n') + '\n' + prose], { packed: true });
+    const flat = pages.flat();
+    // Every roster line must survive as its own page line: packing must not
+    // glue a bullet into a prose wall where the model loses it. (normalize
+    // renders • as *, same as pages do.)
+    for (let i = 0; i < roster.length; i++) {
+        assert.ok(flat.some(line => line.startsWith(`* Teacher number ${i} teaches`)), roster[i].slice(0, 40));
+    }
+});
+
+test('packed layout glues prose within a paragraph but not across blank lines', () => {
+    const para1 = 'First paragraph prose sentence one. '.repeat(3);
+    const para2 = 'Second paragraph prose sentence two. '.repeat(3);
+    const { pages } = layoutBlocks([para1 + '\n\n' + para2], { packed: true });
+    const flat = pages.flat();
+    const joined = flat.join('\n');
+    // Both paragraphs present
+    assert.ok(joined.includes('First paragraph'));
+    assert.ok(joined.includes('Second paragraph'));
+    // A wrapped line must not mix the two paragraphs: find the line with the
+    // start of para1; its tail must not contain para2 text.
+    const firstLine = flat.find(l => l.includes('First paragraph'));
+    assert.ok(!firstLine.includes('Second paragraph'));
+});
+
+test('packed layout stays dense on prose-heavy blocks', () => {
+    // Realistic prose paragraphs (80-120 chars per source line): gluing must
+    // collapse them into fewer, fuller page lines than the unpacked mode.
+    // (Short lines stay separate by design — they read as labels/headers.)
+    const prose = Array.from({ length: 60 }, (_, i) =>
+        `Paragraph ${i} continues with a fairly long prose sentence that carries the narrative forward through the scene.`).join('\n');
+    const packed = layoutBlocks([prose], { packed: true });
+    const unpacked = layoutBlocks([prose], { packed: false });
+    const packedLines = packed.pages.flat().length;
+    const unpackedLines = unpacked.pages.flat().length;
+    assert.ok(packedLines < unpackedLines * .6, `packedLines=${packedLines} unpackedLines=${unpackedLines}`);
+});
+
 test('layoutBlocks reports undrawable characters', () => {
     const { unknown } = layoutBlocks(['\u4e2d\u6587'], { packed: false });
     assert.equal(unknown, 2);

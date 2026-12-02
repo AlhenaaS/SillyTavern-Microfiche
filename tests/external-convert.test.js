@@ -32,15 +32,16 @@ test('with convertSystem off the leading system message stays as text', () => {
     assert.equal(plan.convertedCount, 1);
 });
 
-test('chat coverage includes assistant messages', () => {
+test('chat coverage includes a non-trailing assistant message', () => {
     const messages = [
         msg('system', 'Lens.'),
         msg('user', 'Context.'),
-        msg('assistant', 'Prefill.'),
+        msg('assistant', 'Earlier reply.'),
+        msg('user', 'Follow-up.'),
     ];
     const plan = planExternalConversion(messages, { convertSystem: true });
-    assert.deepEqual(run(plan), [ [ 0, 2 ] ]);
-    assert.equal(plan.convertedCount, 3);
+    assert.deepEqual(run(plan), [ [ 0, 3 ] ]);
+    assert.equal(plan.convertedCount, 4);
 });
 
 test('keepLast keeps the newest chat messages as text regardless of role', () => {
@@ -173,6 +174,68 @@ test('consecutive convertible messages merge into one group', () => {
     const plan = planExternalConversion(messages);
     assert.deepEqual(run(plan), [ [ 0, 5 ] ]);
     assert.equal(plan.convertedChars, plan.totalChars);
+});
+
+test('DS-Comments payload with keepLast 1 pages the setup and history, keeps the anchor', () => {
+    // Real-world shape from a 160k-char request: persona/card/lore/history
+    // arrive as separate user messages, the anchor chapter is the newest one.
+    // The old keepLast:5 semantics kept five of these blocks as text — i.e.
+    // the whole history blob; keepLast:1 keeps only the task itself.
+    const messages = [
+        msg('system', 'Commentary instructions.'),
+        msg('user', 'Persona.'),
+        msg('user', 'Character card.'),
+        msg('user', 'Lore.'),
+        msg('user', 'Earlier chapters: ' + 'x'.repeat(500)),
+        msg('user', 'Past comments.'),
+        msg('user', 'Current chapter: the anchor.'),
+    ];
+    const plan = planExternalConversion(messages, { keepLast: 1 });
+    assert.deepEqual(run(plan), [ [ 0, 5 ] ]);
+    assert.equal(plan.convertedChars, plan.totalChars - 'Current chapter: the anchor.'.length);
+    assert.equal(plan.keptChars, 'Current chapter: the anchor.'.length);
+});
+
+test('a single-blob prompt (Glosses shape) with a tail keeps the whole request as text', () => {
+    // Documented literal semantics: the tail counts messages, and Glosses
+    // packs card, persona, lore AND the anchor into ONE user message. With
+    // keepLast:1 that message IS the newest message, so the whole request
+    // stays as text. The planner does not guess which message is "the task"
+    // — the caller warns when the tail keeps more than it converts.
+    const blob = 'Annotate this post: ' + 'x'.repeat(30000);
+    const messages = [
+        msg('system', 'Annotator contract.'),
+        msg('user', blob),
+    ];
+    const plan = planExternalConversion(messages, { keepLast: 1 });
+    // The system prompt is setup, not a chat message: it converts. The user
+    // blob is the whole tail.
+    assert.deepEqual(run(plan), [ [ 0, 0 ] ]);
+    assert.equal(plan.keptCount, 1);
+    assert.equal(plan.keptChars, blob.length);
+});
+
+test('the trailing assistant prefill never converts', () => {
+    // jailbreakRole 'assistant' sends the prefill as the last message; the
+    // model continues "its own" answer, so it must stay as its original text.
+    const messages = [
+        msg('system', 'S.'),
+        msg('user', 'U.'),
+        msg('assistant', 'Continue here:'),
+    ];
+    const plan = planExternalConversion(messages);
+    assert.deepEqual(run(plan), [ [ 0, 1 ] ]);
+    assert.equal(plan.keptCount, 1);
+});
+
+test('a non-trailing assistant message still converts', () => {
+    const messages = [
+        msg('system', 'S.'),
+        msg('assistant', 'Earlier reply.'),
+        msg('user', 'U.'),
+    ];
+    const plan = planExternalConversion(messages);
+    assert.deepEqual(run(plan), [ [ 0, 2 ] ]);
 });
 
 test('a non-string role payload (null message) is skipped, not a crash', () => {
