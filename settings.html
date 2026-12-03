@@ -116,6 +116,14 @@
                     </select>
                     <small data-i18n="Proxies that reject PDF pages (error 415) need Always PNG — pages cost twice the tokens.">Proxies that reject PDF pages (error 415) need Always PNG — pages cost twice the tokens.</small>
 
+                    <label for="mf_page_transport" data-i18n="PDF transport (custom connections)">PDF transport (custom connections)</label>
+                    <select id="mf_page_transport" class="text_pole">
+                        <option value="auto" data-i18n="Auto: file parts, unless prompt post-processing would drop them">Auto: file parts, unless prompt post-processing would drop them</option>
+                        <option value="image_url" data-i18n="Always image URLs (with prompt post-processing or strict proxies)">Always image URLs (with prompt post-processing or strict proxies)</option>
+                        <option value="file" data-i18n="Always file parts (only with post-processing off)">Always file parts (only with post-processing off)</option>
+                    </select>
+                    <small data-i18n="Message merging (Prompt post-processing) silently deletes file parts from the request — Auto switches PDF pages to image URLs when it is on.">Message merging (Prompt post-processing) silently deletes file parts from the request — Auto switches PDF pages to image URLs when it is on.</small>
+
                     <label for="mf_keep" id="mf_keep_label" data-i18n="Keep newest as text">Keep newest as text</label>
                     <div class="mf-row">
                         <select id="mf_keep_mode" class="text_pole" data-i18n-aria="Keep newest measured in tokens or messages" aria-label="Keep newest measured in tokens or messages">

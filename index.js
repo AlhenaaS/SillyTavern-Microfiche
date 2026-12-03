@@ -53,6 +53,7 @@ const DEFAULTS = Object.freeze({
     showNotifications: false,
     detail: 'medium',
     pageFormat: 'auto',
+    pageTransport: 'auto',
     language: 'auto',
     lorebookImages: {
         mode: 'all',
@@ -441,6 +442,9 @@ function settings() {
     for (const [key, value] of Object.entries(DEFAULTS.asImages)) {
         if (typeof asImages[key] !== 'boolean') asImages[key] = value;
     }
+    // PDF page transport on non-Google sources: 'auto' picks file parts unless
+    // the host's prompt post-processing would strip them (see pagePart).
+    if (![ 'auto', 'file', 'image_url' ].includes(s.pageTransport)) s.pageTransport = 'auto';
     // External requests: paging for what other extensions send through
     // connection profiles. Same identity-stable treatment as asImages.
     const external = s.external && typeof s.external === 'object' && !Array.isArray(s.external) ? s.external : (s.external = {});
@@ -523,7 +527,18 @@ function pageCost(format = pageFormat()) {
 // audit path keys on the url, not the part shape.
 function pagePart(url, format) {
     if (format === 'pdf' && !GEMINI_SOURCES.includes(oai().chat_completion_source)) {
-        return { type: 'file', file: { filename: 'page.pdf', file_data: url } };
+        // The host's prompt post-processing (merge/semi/strict) flattens array
+        // contents and restores only image_url parts — a file part is silently
+        // dropped from the request, pages and all. So 'auto' rides image_url
+        // whenever post-processing can run, and file parts only when it can't.
+        const transport = settings().pageTransport ?? 'auto';
+        const merged = String(oai().custom_prompt_post_processing ?? 'none') !== 'none';
+        const asFile = transport === 'file' || (transport === 'auto' && !merged);
+        if (asFile) {
+            if (merged) notify('warning', 'transport', tr('Prompt post-processing deletes file parts — PDF pages are lost from this request. Set PDF transport to Auto or image URLs.'));
+            return { type: 'file', file: { filename: 'page.pdf', file_data: url } };
+        }
+        return { type: 'image_url', image_url: { url: url } };
     }
     return { type: 'image_url', image_url: { url: url } };
 }
@@ -2606,6 +2621,10 @@ function bindSettings() {
     });
     $('#mf_page_format').val(s.pageFormat ?? 'auto').on('change', function() {
         s.pageFormat = [ 'png', 'pdf' ].includes(this.value) ? this.value : 'auto';
+        save();
+    });
+    $('#mf_page_transport').val(s.pageTransport ?? 'auto').on('change', function() {
+        s.pageTransport = [ 'file', 'image_url' ].includes(this.value) ? this.value : 'auto';
         save();
     });
     $('#mf_notifications').prop('checked', s.showNotifications).on('change', function() {
